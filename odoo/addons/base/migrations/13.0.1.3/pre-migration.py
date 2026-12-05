@@ -5,6 +5,7 @@
 # License AGPL-3.0 or later (http://www.gnu.org/licenses/agpl.html).
 
 import csv
+from psycopg2 import sql
 from openupgradelib import openupgrade
 from openupgradelib import openupgrade_merge_records
 from odoo.addons.openupgrade_records.lib import apriori
@@ -572,14 +573,110 @@ _obsolete_tables = (
 )
 
 
-def fix_lang_table(cr):
-    """Avoid error on normal update process due to changed language codes"""
+def fix_lang_table(env):
+    """Rename the language codes changed in 13.0 wherever a code is stored.
+
+    res_lang.code is referenced by foreign keys that don't cascade updates
+    (ir_translation.lang), and copied without any key into other columns
+    (res_partner.lang, mail_template.lang, website.default_lang_code...).
+    The keys are dropped for the rename and restored with their own
+    definition. When the new code already exists, the old language is merged
+    into it instead of violating the uniqueness of the code.
+    """
+    cr = env.cr
+    renames = []
     for old_code, new_code in lang_code_renames:
+        cr.execute("SELECT id, active FROM res_lang WHERE code = %s",
+                   (old_code, ))
+        old = cr.fetchone()
+        if old:
+            cr.execute("SELECT id FROM res_lang WHERE code = %s", (new_code, ))
+            new = cr.fetchone()
+            renames.append((old_code, new_code, old, new and new[0]))
+    if not renames:
+        return
+    cr.execute(
+        """SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid)
+        FROM pg_constraint
+        WHERE contype = 'f' AND confrelid = 'res_lang'::regclass
+            AND confkey = ARRAY[(
+                SELECT attnum FROM pg_attribute
+                WHERE attrelid = 'res_lang'::regclass AND attname = 'code')]
+        """)
+    foreign_keys = cr.fetchall()
+    cr.execute(
+        """SELECT c.table_name, c.column_name
+        FROM information_schema.columns c
+        JOIN information_schema.tables t
+            ON t.table_schema = c.table_schema
+            AND t.table_name = c.table_name
+        WHERE c.table_schema = current_schema()
+            AND t.table_type = 'BASE TABLE'
+            AND c.data_type IN ('character varying', 'text')
+            AND c.column_name ~ '(^|_)lang(_code)?$'
+        ORDER BY 1, 2
+        """)
+    code_columns = cr.fetchall()
+    for table, name, _definition in foreign_keys:
         openupgrade.logged_query(
-            cr,
-            "UPDATE res_lang SET code=%s WHERE code=%s",
-            (new_code, old_code)
-        )
+            cr, "ALTER TABLE %s DROP CONSTRAINT %s" % (table, name))
+    for old_code, new_code, (old_id, old_active), new_id in renames:
+        args = {"old": old_code, "new": new_code}
+        if new_id:
+            # Drop the translations the new language already has, as the
+            # unique indexes of ir_translation would reject them
+            openupgrade.logged_query(
+                cr, """
+                DELETE FROM ir_translation o
+                USING ir_translation n
+                WHERE o.lang = %(old)s AND n.lang = %(new)s
+                    AND n.type = o.type AND (
+                        (o.type = 'code' AND md5(n.src) = md5(o.src))
+                        OR (o.type = 'model' AND n.name = o.name
+                            AND n.res_id = o.res_id)
+                        OR (n.name = o.name AND md5(n.src) = md5(o.src)
+                            AND (n.res_id IS NOT DISTINCT FROM o.res_id
+                                 OR o.type IN ('selection', 'constraint',
+                                               'sql_constraint'))))
+                """, args)
+        for table, column in code_columns:
+            openupgrade.logged_query(
+                cr,
+                sql.SQL("UPDATE {t} SET {c} = %(new)s WHERE {c} = %(old)s"
+                        ).format(t=sql.Identifier(table),
+                                 c=sql.Identifier(column)),
+                args, skip_no_result=True)
+        openupgrade.logged_query(
+            cr, """
+            UPDATE ir_default SET json_value = %(new_json)s
+            WHERE json_value = %(old_json)s AND field_id IN (
+                SELECT id FROM ir_model_fields WHERE name = 'lang')
+            """, {"old_json": '"%s"' % old_code,
+                  "new_json": '"%s"' % new_code},
+            skip_no_result=True)
+        if new_id:
+            # Keep the XML-ID of the old language, which 13.0 loads with the
+            # new code, on the record that survives
+            openupgrade.logged_query(
+                cr, """
+                UPDATE ir_model_data SET res_id = %s
+                WHERE model = 'res.lang' AND res_id = %s""",
+                (new_id, old_id))
+            if old_active:
+                openupgrade.logged_query(
+                    cr, "UPDATE res_lang SET active = TRUE WHERE id = %s",
+                    (new_id, ))
+            openupgrade_merge_records.merge_records(
+                env, "res.lang", [old_id], new_id, method="sql",
+                model_table="res_lang")
+        else:
+            openupgrade.logged_query(
+                cr, "UPDATE res_lang SET code = %s WHERE id = %s",
+                (new_code, old_id))
+    for table, name, definition in foreign_keys:
+        openupgrade.logged_query(
+            cr, "ALTER TABLE %s ADD CONSTRAINT %s %s" % (
+                table, name, definition))
 
 
 def fix_country_state_xml_id_on_existing_records(cr):
@@ -806,7 +903,7 @@ def migrate(env, version):
     openupgrade.rename_xmlids(env.cr, xmlid_renames_res_country_state)
     openupgrade.rename_xmlids(env.cr, xmlid_renames_ir_model_access)
     fill_ir_model_data_noupdate(env)
-    fix_lang_table(env.cr)
+    fix_lang_table(env)
     fix_country_state_xml_id_on_existing_records(env.cr)
     remove_offending_translations(env)
     handle_web_favicon_module(env)
